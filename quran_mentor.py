@@ -16,7 +16,7 @@ def get_age_persona(age: int) -> str:
         return "СТАРШЕЕ ПОКОЛЕНИЕ (55+ лет): Проявляй особое почтение, мягкость и глубокое уважение к возрасту."
 
 def search_quran_verses(query: str, lang_code: str) -> str:
-       url = "https://" + "api.quran" + ".com/api/v4/search"
+    url = "https://" + "api.quran" + ".com/api/v4/search"
     params = {"q": query, "size": 3, "language": lang_code}
     try:
         response = requests.get(url, params=params, timeout=5)
