@@ -6,6 +6,8 @@ import requests
 from hijridate import Gregorian
 from languages_config import LANGUAGES
 
+_CARD_CACHE = {}
+
 ISLAMIC_HOLIDAYS = {
     (1, 1): {"ru": {"title": "Исламский Новый год (1 Мухаррам)", "desc": "Начало нового года по лунному календарю Хиджры — время обновления намерений и благих дел."}},
     (1, 10): {"ru": {"title": "День Ашура (10 Мухаррам)", "desc": "День поста, благодарности Всевышнему и памяти о спасении пророка Мусы (мир ему)."}},
@@ -42,27 +44,35 @@ def get_daily_content(lang_code: str = "ru", day_offset: int = 0) -> dict:
     except Exception:
         pass
 
+    cache_key = (today_str, lang_code)
+    if cache_key in _CARD_CACHE:
+        return _CARD_CACHE[cache_key]
+
     hijri_tuple = (hijri_date.month, hijri_date.day)
     if hijri_tuple in ISLAMIC_HOLIDAYS:
         holiday = ISLAMIC_HOLIDAYS[hijri_tuple]
         loc = holiday.get(lang_code, holiday["ru"])
-        return {"is_holiday": True, "hijri_date": hijri_str, "title": loc["title"], "description": loc["desc"]}
+        res_card = {"is_holiday": True, "hijri_date": hijri_str, "title": loc["title"], "description": loc["desc"]}
+        _CARD_CACHE[cache_key] = res_card
+        return res_card
 
     day_of_year = today.timetuple().tm_yday
     verse_key = DAILY_VERSES_KEYS[day_of_year % len(DAILY_VERSES_KEYS)]
     try:
         base_api = "https://" + "api.quran" + ".com/api/v4/verses/by_key/"
         url = f"{base_api}{verse_key}"
-        res = requests.get(url, params={"translations": lang_info["translation_id"], "fields": "text_uthmani"}, timeout=5).json()
+        res = requests.get(url, params={"translations": lang_info["translation_id"], "fields": "text_uthmani"}, timeout=4).json()
         verse_data = res["verse"]
         clean_text = re.sub(r'<[^>]+>', '', verse_data["translations"][0]["text"])
-        return {
+        res_card = {
             "is_holiday": False,
             "hijri_date": hijri_str,
             "title": f"{lang_info['daily_label']} ({verse_key})",
             "arabic_text": verse_data.get("text_uthmani", ""),
             "description": clean_text
         }
+        _CARD_CACHE[cache_key] = res_card
+        return res_card
     except Exception:
         return {
             "is_holiday": False,
