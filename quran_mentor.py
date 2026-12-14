@@ -2,7 +2,7 @@ import os
 import requests
 from languages_config import LANGUAGES
 
-GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
 def get_age_persona(age: int) -> str:
     if age <= 13:
@@ -18,7 +18,7 @@ def search_quran_verses(query: str, lang_code: str) -> str:
     url = "https://" + "api.quran" + ".com/api/v4/search"
     params = {"q": query, "size": 3, "language": lang_code}
     try:
-        response = requests.get(url, params=params, timeout=4)
+        response = requests.get(url, params=params, timeout=3)
         if response.status_code == 200:
             results = response.json().get("search", {}).get("results", [])
             if results:
@@ -28,23 +28,24 @@ def search_quran_verses(query: str, lang_code: str) -> str:
     return "Используй только общеизвестные точные аяты с проверенной нумерацией."
 
 def call_gemini_direct(prompt: str, system_prompt: str = "") -> str:
-    base_url = "https://" + "generativelanguage.googleapis" + ".com/v1beta/models/"
-    for model_name in ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]:
-        url = f"{base_url}{model_name}:generateContent?key={GEMINI_KEY}"
+    host = "generativelanguage.googleapis" + ".com"
+    last_err = "Нет ответа от API"
+    for model_name in ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-flash-preview"]:
+        url = f"https://{host}/v1beta/models/{model_name}:generateContent?key={GEMINI_KEY}"
         payload = {
             "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.4, "maxOutputTokens": 1000}
+            "generationConfig": {"temperature": 0.4, "maxOutputTokens": 900}
         }
         if system_prompt:
             payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
         try:
-            res = requests.post(url, json=payload, timeout=15)
+            res = requests.post(url, json=payload, timeout=12)
             data = res.json()
             if res.status_code == 200 and "candidates" in data:
                 return data["candidates"][0]["content"]["parts"][0]["text"]
-            last_err = data.get("error", {}).get("message", str(res.status_code))
+            last_err = f"[{model_name}] " + data.get("error", {}).get("message", str(res.status_code))
         except Exception as e:
-            last_err = str(e)
+            last_err = f"[{model_name}] {str(e)}"
     raise RuntimeError(last_err)
 
 def ask_quran_mentor(user_name: str, user_age: int, lang_code: str, user_question: str) -> str:
@@ -68,7 +69,7 @@ def ask_quran_mentor(user_name: str, user_age: int, lang_code: str, user_questio
     try:
         return call_gemini_direct(user_question, system_prompt)
     except Exception as e:
-        return f"{lang_info['greeting']}, {user_name}! Вспомни слова Всевышнего (Коран, 3:134): «...которые сдерживают гнев и прощают людей. Поистине, Аллах любит творящих добро». (Ошибка API: {str(e)[:100]})"
+        return f"{lang_info['greeting']}, {user_name}! Вспомни слова Всевышнего (Коран, 3:134): «...которые сдерживают гнев и прощают людей. Поистине, Аллах любит творящих добро».\n\n(Деталь: {str(e)[:140]})"
 
 def generate_personal_dua(user_name: str, target_name: str, situation: str, lang_code: str) -> str:
     lang_info = LANGUAGES.get(lang_code, LANGUAGES["en"])
