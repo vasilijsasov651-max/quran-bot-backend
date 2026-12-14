@@ -308,8 +308,8 @@ async def ask_mentor_endpoint(data: AskRequest):
                 await db.execute("UPDATE users SET daily_free_left = daily_free_left - 1 WHERE user_id = ?", (data.user_id,))
             elif user["paid_questions_left"] > 0:
                 await db.execute("UPDATE users SET paid_questions_left = paid_questions_left - 1 WHERE user_id = ?", (data.user_id,))
-            elif user["internal_stars"] >= 50:
-                await db.execute("UPDATE users SET internal_stars = internal_stars - 50 WHERE user_id = ?", (data.user_id,))
+            elif user["internal_stars"] >= 25:
+                await db.execute("UPDATE users SET internal_stars = internal_stars - 25 WHERE user_id = ?", (data.user_id,))
             else:
                 return {"status": "limit_reached"}
         await db.commit()
