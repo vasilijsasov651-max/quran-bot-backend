@@ -4,6 +4,7 @@ import asyncio
 import datetime
 import aiosqlite
 from fastapi import FastAPI, HTTPException
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from aiogram import Bot, Dispatcher, F
@@ -102,7 +103,7 @@ async def daily_broadcast_loop():
                     db.row_factory = aiosqlite.Row
                     users = await (await db.execute("SELECT user_id, lang, day_offset FROM users")).fetchall()
                     for u in users:
-                        card = get_daily_content(u["lang"] or "ru", u["day_offset"] or 0)
+                        card = await run_in_threadpool(get_daily_content, u["lang"] or "ru", u["day_offset"] or 0)
                         text = f"🌙 <b>{card['hijri_date']}</b>\n\n✨ <b>{card['title']}</b>\n\n"
                         if card.get("arabic_text"):
                             text += f"<code>{card['arabic_text']}</code>\n\n"
@@ -153,7 +154,7 @@ async def process_successful_payment(message: Message):
             await db.commit()
         if dua_row:
             lang = user_row["lang"] if user_row else "ru"
-            dua_text = generate_personal_dua(dua_row["author_name"], dua_row["target_name"], dua_row["request_text"], lang)
+            dua_text = await run_in_threadpool(generate_personal_dua, dua_row["author_name"], dua_row["target_name"], dua_row["request_text"], lang)
             await message.answer(f"🤲 <b>Ваше личное Дуа готово:</b>\n\n{dua_text}", parse_mode="HTML")
         return
 
@@ -177,10 +178,18 @@ async def process_successful_payment(message: Message):
             await db.execute("UPDATE users SET unlimited_until = ? WHERE user_id = ?", (new_until, user_id))
         await db.commit()
     await message.answer(f"✅ Оплата прошла успешно! Активировано: <b>{service['title']}</b>.", parse_mode="HTML")
+async def safe_start_bot():
+    if not BOT_TOKEN:
+        return
+    try:
+        await dp.start_polling(bot)
+    except Exception as e:
+        print(f"Bot polling error: {e}")
+
 @app.on_event("startup")
 async def on_startup():
     await init_db()
-    asyncio.create_task(dp.start_polling(bot))
+    asyncio.create_task(safe_start_bot())
     asyncio.create_task(daily_broadcast_loop())
 
 @app.get("/")
@@ -237,7 +246,7 @@ async def api_init(user_id: int, lang: str = "ru"):
                 await db.commit()
                 user = await (await db.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))).fetchone()
 
-        daily_card = get_daily_content(user["lang"] or lang, user["day_offset"] or 0)
+        daily_card = await run_in_threadpool(get_daily_content, user["lang"] or lang, user["day_offset"] or 0)
         liked_row = await (await db.execute("SELECT 1 FROM post_likes WHERE post_key = ? AND user_id = ?", (today_str, user_id))).fetchone()
         likes_count = (await (await db.execute("SELECT COUNT(*) FROM post_likes WHERE post_key = ?", (today_str,))).fetchone())[0]
         daily_card["is_liked"] = bool(liked_row)
@@ -245,7 +254,9 @@ async def api_init(user_id: int, lang: str = "ru"):
         return {"profile": dict(user), "daily_card": daily_card}
 @app.post("/api/profile")
 async def update_profile(data: ProfileUpdate):
+    today_str = datetime.date.today().isoformat()
     async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("INSERT OR IGNORE INTO users (user_id, lang, internal_stars, daily_free_left, last_free_reset, last_daily_bonus) VALUES (?, ?, 10, 3, ?, ?)", (data.user_id, data.lang, today_str, today_str))
         await db.execute("UPDATE users SET name = ?, age = ?, lang = ?, day_offset = ? WHERE user_id = ?", (data.name, data.age, data.lang, data.day_offset, data.user_id))
         await db.commit()
     return {"status": "ok"}
@@ -298,7 +309,7 @@ async def ask_mentor_endpoint(data: AskRequest):
                 return {"status": "limit_reached"}
         await db.commit()
 
-    answer = ask_quran_mentor(user["name"] or "Друг", user["age"], user["lang"], data.question)
+    answer = await run_in_threadpool(ask_quran_mentor, user["name"] or "Друг", user["age"], user["lang"], data.question)
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("INSERT INTO chat_history (user_id, question, answer) VALUES (?, ?, ?)", (data.user_id, data.question, answer))
         await db.commit()
