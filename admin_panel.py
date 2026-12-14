@@ -10,7 +10,7 @@ from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKe
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 
-ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
+ADMIN_ID = int(os.environ.get("ADMIN_ID", "").strip() or "0")
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 WEBAPP_URL = os.environ.get("WEBAPP_URL", "https://vercel.app")
 DB_PATH = "quran_app.db"
@@ -172,7 +172,11 @@ async def process_grant(message: Message, state: FSMContext):
     uid = int(message.text.strip())
     until = (datetime.date.today() + datetime.timedelta(days=30)).isoformat()
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE users SET unlimited_until = ?, internal_stars = internal_stars + 100 WHERE user_id = ?", (until, uid))
+        cursor = await db.execute("UPDATE users SET unlimited_until = ?, internal_stars = internal_stars + 100 WHERE user_id = ?", (until, uid))
         await db.commit()
+        rows_updated = cursor.rowcount
     await state.clear()
-    await message.answer(f"✅ Пользователю <code>{uid}</code> выдан безлимит до <b>{until}</b> и +100 ✨.", parse_mode="HTML")
+    if rows_updated == 0:
+        await message.answer(f"⚠️ Пользователь с ID <code>{uid}</code> не найден в базе.", parse_mode="HTML")
+    else:
+        await message.answer(f"✅ Пользователю <code>{uid}</code> выдан безлимит до <b>{until}</b> и +100 ✨.", parse_mode="HTML")
