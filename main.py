@@ -23,25 +23,20 @@ WEBAPP_URL = os.environ.get("WEBAPP_URL", "https://vercel.app")
 DB_PATH = "quran_app.db"
 
 SERVICES_CATALOG = {
-    "pack_5": {
-        "title": "Пакет +5 вопросов Знатоку Корана",
-        "description": "5 дополнительных вопросов (не сгорают в конце дня) + 20 бонусных звёзд.",
-        "stars": 30, "bonus_stars": 20, "add_questions": 5, "unlimited_days": 0
-    },
     "unlimited_30d": {
         "title": "Безлимитный доступ на 30 дней",
         "description": "Неограниченное общение со Знатоком Корана на 30 дней + 100 бонусных звёзд.",
-        "stars": 150, "bonus_stars": 100, "add_questions": 0, "unlimited_days": 30
+        "stars": 99, "bonus_stars": 100, "add_questions": 0, "unlimited_days": 30
     },
     "dua_standard": {
         "title": "Личное Дуа по Корану и Сунне",
         "description": "Персональная молитва (арабский текст, транскрипция и перевод) в личные сообщения.",
-        "stars": 25, "bonus_stars": 15, "add_questions": 0, "unlimited_days": 0
+        "stars": 19, "bonus_stars": 15, "add_questions": 0, "unlimited_days": 0
     },
     "dua_community": {
         "title": "Личное Дуа + Стена сообщества (7 дней)",
         "description": "Личное Дуа в личку + публикация просьбы на Стене Дуа для общей молитвы.",
-        "stars": 60, "bonus_stars": 40, "add_questions": 0, "unlimited_days": 0
+        "stars": 33, "bonus_stars": 40, "add_questions": 0, "unlimited_days": 0
     }
 }
 bot = Bot(token=BOT_TOKEN)
