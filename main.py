@@ -1,51 +1,60 @@
 import os
-import datetime
+import json
 import asyncio
+import datetime
 import aiosqlite
-from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from aiogram import Bot, Dispatcher, types, F
-from aiogram.filters import CommandStart
-from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
-from aiogram.types import LabeledPrice, WebAppInfo, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import Command
+from aiogram.types import (
+    Message, LabeledPrice, PreCheckoutQuery,
+    InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo
+)
 
-from quran_mentor import ask_quran_mentor, generate_personal_dua
 from daily_card import get_daily_content
-from admin_panel import admin_router, init_admin_db
+from quran_mentor import ask_quran_mentor, generate_personal_dua
+from admin_panel import admin_router
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-WEBAPP_URL = os.environ.get("WEBAPP_URL", "https://" + "vercel.app")
+WEBAPP_URL = os.environ.get("WEBAPP_URL", "https://vercel.app")
 DB_PATH = "quran_app.db"
-DAILY_FREE_LIMIT = 3
 
 SERVICES_CATALOG = {
-    "pack_5": {"title": "Пакет +5 вопросов", "description": "5 дополнительных обращений к знатоку Корана + 20 звёзд.", "stars": 30, "questions_add": 5, "bonus_stars": 20},
-    "unlimited_30d": {"title": "Безлимит на 30 дней", "description": "Неограниченное общение со знатоком Корана на 30 дней + 100 звёзд.", "stars": 150, "days_add": 30, "bonus_stars": 100},
-    "dua_standard": {"title": "Персональное Дуа по Корану", "description": "Составление личной мольбы на арабском с транскрипцией и переводом.", "stars": 25, "bonus_stars": 15},
-    "dua_community": {"title": "Личное Дуа + Молитва сообщества", "description": "Персональное Дуа + публикация на Стене Дуа на 7 дней.", "stars": 60, "bonus_stars": 40}
+    "pack_5": {
+        "title": "Пакет +5 вопросов Знатоку Корана",
+        "description": "5 дополнительных вопросов (не сгорают в конце дня) + 20 бонусных звёзд.",
+        "stars": 30, "bonus_stars": 20, "add_questions": 5, "unlimited_days": 0
+    },
+    "unlimited_30d": {
+        "title": "Безлимитный доступ на 30 дней",
+        "description": "Неограниченное общение со Знатоком Корана на 30 дней + 100 бонусных звёзд.",
+        "stars": 150, "bonus_stars": 100, "add_questions": 0, "unlimited_days": 30
+    },
+    "dua_standard": {
+        "title": "Личное Дуа по Корану и Сунне",
+        "description": "Персональная молитва (арабский текст, транскрипция и перевод) в личные сообщения.",
+        "stars": 25, "bonus_stars": 15, "add_questions": 0, "unlimited_days": 0
+    },
+    "dua_community": {
+        "title": "Личное Дуа + Стена сообщества (7 дней)",
+        "description": "Личное Дуа в личку + публикация просьбы на Стене Дуа для общей молитвы.",
+        "stars": 60, "bonus_stars": 40, "add_questions": 0, "unlimited_days": 0
+    }
 }
-
-BUTTON_LABELS = {
-    "ru": {"open": "🌙 Открыть приложение", "like": "❤️ Нравится (+5 ✨)"},
-    "en": {"open": "🌙 Open App", "like": "❤️ Like (+5 ✨)"},
-    "ar": {"open": "🌙 افتح التطبيق", "like": "❤️ أعجبني (+5 ✨)"},
-    "fa": {"open": "🌙 باز کردن برنامه", "like": "❤️ پسندیدم (+5 ✨)"},
-    "ur": {"open": "🌙 ایپ کھولیں", "like": "❤️ پسند کریں (+5 ✨)"},
-    "id": {"open": "🌙 Buka Aplikasi", "like": "❤️ Suka (+5 ✨)"},
-    "ms": {"open": "🌙 Buka Aplikasi", "like": "❤️ Suka (+5 ✨)"},
-    "uz": {"open": "🌙 Ilovani ochish", "like": "❤️ Yoqdi (+5 ✨)"},
-    "kk": {"open": "🌙 Қосымшаны ашу", "like": "❤️ Ұнады (+5 ✨)"},
-    "tg": {"open": "🌙 Кушодани барнома", "like": "❤️ Маъқул (+5 ✨)"},
-    "tr": {"open": "🌙 Uygulamayı Aç", "like": "❤️ Beğen (+5 ✨)"},
-    "az": {"open": "🌙 Tətbiqi aç", "like": "❤️ Bəyəndim (+5 ✨)"},
-    "bn": {"open": "🌙 অ্যাপ খুলুন", "like": "❤️ পছন্দ (+5 ✨)"}
-}
-
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 dp.include_router(admin_router)
+app = FastAPI(title="Quran & Hijri Daily API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 async def init_db():
     async with aiosqlite.connect(DB_PATH) as db:
@@ -58,163 +67,125 @@ async def init_db():
                 day_offset INTEGER DEFAULT 0,
                 internal_stars INTEGER DEFAULT 10,
                 daily_free_left INTEGER DEFAULT 3,
+                last_free_reset TEXT DEFAULT '',
+                last_daily_bonus TEXT DEFAULT '',
                 paid_questions_left INTEGER DEFAULT 0,
                 unlimited_until TEXT DEFAULT '',
-                last_active_date TEXT DEFAULT '',
-                ton_wallet TEXT DEFAULT '',
-                is_subscribed INTEGER DEFAULT 1
+                ton_wallet TEXT DEFAULT ''
             )
         """)
+        await db.execute("CREATE TABLE IF NOT EXISTS chat_history (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, question TEXT, answer TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
+        await db.execute("CREATE TABLE IF NOT EXISTS post_likes (post_key TEXT, user_id INTEGER, PRIMARY KEY (post_key, user_id))")
+        await db.execute("CREATE TABLE IF NOT EXISTS custom_daily_posts (post_date TEXT PRIMARY KEY, translations_json TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
         await db.execute("""
-            CREATE TABLE IF NOT EXISTS chat_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER,
-                question TEXT,
-                answer TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS post_likes (
-                post_key TEXT,
-                user_id INTEGER,
-                PRIMARY KEY (post_key, user_id)
-            )
-        """)
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS dua_wall (
+            CREATE TABLE IF NOT EXISTS dua_requests (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER,
                 author_name TEXT,
                 target_name TEXT,
                 request_text TEXT,
+                tier TEXT,
+                status TEXT DEFAULT 'pending_payment',
                 ameen_count INTEGER DEFAULT 1,
-                is_pinned INTEGER DEFAULT 0,
+                expires_at TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        await db.execute("CREATE TABLE IF NOT EXISTS dua_ameens (dua_id INTEGER, user_id INTEGER, PRIMARY KEY (dua_id, user_id))")
         await db.commit()
-    await init_admin_db()
+async def daily_broadcast_loop():
+    while True:
+        try:
+            now_utc = datetime.datetime.now(datetime.timezone.utc)
+            if now_utc.hour == 6 and now_utc.minute == 0:
+                async with aiosqlite.connect(DB_PATH) as db:
+                    db.row_factory = aiosqlite.Row
+                    users = await (await db.execute("SELECT user_id, lang, day_offset FROM users")).fetchall()
+                    for u in users:
+                        card = get_daily_content(u["lang"] or "ru", u["day_offset"] or 0)
+                        text = f"🌙 <b>{card['hijri_date']}</b>\n\n✨ <b>{card['title']}</b>\n\n"
+                        if card.get("arabic_text"):
+                            text += f"<code>{card['arabic_text']}</code>\n\n"
+                        text += f"{card['description']}"
+                        kb = InlineKeyboardMarkup(inline_keyboard=[[
+                            InlineKeyboardButton(text="🌙 Открыть приложение", web_app=WebAppInfo(url=WEBAPP_URL))
+                        ]])
+                        try:
+                            await bot.send_message(u["user_id"], text, parse_mode="HTML", reply_markup=kb)
+                        except Exception:
+                            pass
+                        await asyncio.sleep(0.05)
+                await asyncio.sleep(65)
+        except Exception:
+            pass
+        await asyncio.sleep(25)
 
-@dp.message(CommandStart())
-async def cmd_start(message: types.Message):
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🌙 Открыть приложение", web_app=WebAppInfo(url=WEBAPP_URL))]
-    ])
+@dp.message(Command("start"))
+async def cmd_start(message: Message):
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🌙 Открыть Nur & Quran", web_app=WebAppInfo(url=WEBAPP_URL))
+    ]])
     await message.answer(
-        "Ассаляму алейкум! 🌙\n\n"
-        "Добро пожаловать в исламский календарь и помощник по Священному Корану.\n"
-        "Нажмите кнопку ниже, чтобы войти:",
+        "Ассаляму алейкум! Добро пожаловать в <b>Nur & Quran Daily</b>.\n\nНажмите кнопку ниже, чтобы открыть аят дня, Стену Дуа и задать вопрос Знатоку Корана.",
+        parse_mode="HTML",
         reply_markup=kb
     )
 
 @dp.pre_checkout_query()
-async def process_pre_checkout(pre_checkout_query: types.PreCheckoutQuery):
+async def process_pre_checkout(pre_checkout_query: PreCheckoutQuery):
     await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=True)
-
 @dp.message(F.successful_payment)
-async def process_successful_payment(message: types.Message):
-    user_id = message.from_user.id
+async def process_successful_payment(message: Message):
     payload = message.successful_payment.invoice_payload
+    user_id = message.from_user.id
 
-    if payload.startswith("dua_order:"):
-        _, order_id, tier = payload.split(":")
+    if payload.startswith("dua:"):
+        _, dua_id_str, tier = payload.split(":")
+        dua_id = int(dua_id_str)
         service = SERVICES_CATALOG[tier]
+        expires_at = (datetime.date.today() + datetime.timedelta(days=7)).isoformat() if tier == "dua_community" else ""
         async with aiosqlite.connect(DB_PATH) as db:
             db.row_factory = aiosqlite.Row
-            if tier == "dua_community":
-                await db.execute("UPDATE dua_wall SET is_pinned = 1 WHERE id = ?", (int(order_id),))
             await db.execute("UPDATE users SET internal_stars = internal_stars + ? WHERE user_id = ?", (service["bonus_stars"], user_id))
-            await db.commit()
-
-            dua_row = await (await db.execute("SELECT * FROM dua_wall WHERE id = ?", (int(order_id),))).fetchone()
+            await db.execute("UPDATE dua_requests SET status = 'active', expires_at = ? WHERE id = ?", (expires_at, dua_id))
+            dua_row = await (await db.execute("SELECT * FROM dua_requests WHERE id = ?", (dua_id,))).fetchone()
             user_row = await (await db.execute("SELECT lang FROM users WHERE user_id = ?", (user_id,))).fetchone()
-
-        dua_text = generate_personal_dua(
-            user_name=dua_row["author_name"] or "Раб Аллаха",
-            target_name=dua_row["target_name"],
-            situation=dua_row["request_text"],
-            lang_code=user_row["lang"] if user_row else "ru"
-        )
-        await message.answer(f"🤲 **Ваше персональное Дуа готово:**\n\n{dua_text}", parse_mode="Markdown")
+            await db.commit()
+        if dua_row:
+            lang = user_row["lang"] if user_row else "ru"
+            dua_text = generate_personal_dua(dua_row["author_name"], dua_row["target_name"], dua_row["request_text"], lang)
+            await message.answer(f"🤲 <b>Ваше личное Дуа готово:</b>\n\n{dua_text}", parse_mode="HTML")
         return
 
     service = SERVICES_CATALOG.get(payload)
     if not service:
         return
-
     async with aiosqlite.connect(DB_PATH) as db:
-        if payload == "pack_5":
-            await db.execute("UPDATE users SET paid_questions_left = paid_questions_left + ?, internal_stars = internal_stars + ? WHERE user_id = ?", (5, service["bonus_stars"], user_id))
-        elif payload == "unlimited_30d":
-            until_date = (datetime.date.today() + datetime.timedelta(days=30)).isoformat()
-            await db.execute("UPDATE users SET unlimited_until = ?, internal_stars = internal_stars + ? WHERE user_id = ?", (until_date, service["bonus_stars"], user_id))
-        await db.commit()
-
-    await message.answer(f"Баракаллаху фикум! ✨ Услуга «{service['title']}» активирована.")
-
-@dp.callback_query(F.data.startswith("chat_like:"))
-async def handle_chat_like(callback: types.CallbackQuery):
-    post_key = callback.data.split(":")[1]
-    user_id = callback.from_user.id
-    async with aiosqlite.connect(DB_PATH) as db:
-        exists = await (await db.execute("SELECT 1 FROM post_likes WHERE post_key = ? AND user_id = ?", (post_key, user_id))).fetchone()
-        if exists:
-            await callback.answer("Вы уже отметили сегодняшний пост ❤️")
-            return
-        await db.execute("INSERT INTO post_likes (post_key, user_id) VALUES (?, ?)", (post_key, user_id))
-        await db.execute("UPDATE users SET internal_stars = internal_stars + 5 WHERE user_id = ?", (user_id,))
-        await db.commit()
-    await callback.answer("Баракаллаху фикум! Вам начислено +5 ✨ звёзд!", show_alert=True)
-async def daily_morning_broadcaster():
-    last_sent_date = ""
-    while True:
-        now_utc = datetime.datetime.now(datetime.timezone.utc)
-        today_str = now_utc.date().isoformat()
-        if now_utc.hour == 6 and last_sent_date != today_str:
-            last_sent_date = today_str
-            cards_cache = {}
-            async with aiosqlite.connect(DB_PATH) as db:
-                db.row_factory = aiosqlite.Row
-                users = await (await db.execute("SELECT user_id, lang, day_offset FROM users WHERE is_subscribed = 1")).fetchall()
-
-            for u in users:
-                lang = u["lang"] or "en"
-                key = (lang, u["day_offset"] or 0)
-                if key not in cards_cache:
-                    card = get_daily_content(lang_code=lang, day_offset=key[1])
-                    ar = f"\n\n{card['arabic_text']}\n" if card.get("arabic_text") else "\n"
-                    cards_cache[key] = f"🗓 *{card['hijri_date']}*\n\n✨ *{card['title']}*{ar}\n{card['description']}"
-
-                labels = BUTTON_LABELS.get(lang, BUTTON_LABELS["en"])
-                kb = InlineKeyboardMarkup(inline_keyboard=[
-                    [InlineKeyboardButton(text=labels["like"], callback_data=f"chat_like:{today_str}")],
-                    [InlineKeyboardButton(text=labels["open"], web_app=WebAppInfo(url=WEBAPP_URL))]
-                ])
+        db.row_factory = aiosqlite.Row
+        await db.execute("UPDATE users SET internal_stars = internal_stars + ?, paid_questions_left = paid_questions_left + ? WHERE user_id = ?", (service["bonus_stars"], service["add_questions"], user_id))
+        if service["unlimited_days"] > 0:
+            row = await (await db.execute("SELECT unlimited_until FROM users WHERE user_id = ?", (user_id,))).fetchone()
+            base_date = datetime.date.today()
+            if row and row["unlimited_until"]:
                 try:
-                    await bot.send_message(chat_id=u["user_id"], text=cards_cache[key], reply_markup=kb, parse_mode="Markdown")
-                    await asyncio.sleep(0.05)
-                except TelegramForbiddenError:
-                    async with aiosqlite.connect(DB_PATH) as db:
-                        await db.execute("UPDATE users SET is_subscribed = 0 WHERE user_id = ?", (u["user_id"],))
-                        await db.commit()
-                except TelegramRetryAfter as e:
-                    await asyncio.sleep(e.retry_after)
-                except Exception:
+                    existing = datetime.date.fromisoformat(row["unlimited_until"])
+                    if existing > base_date:
+                        base_date = existing
+                except ValueError:
                     pass
-        await asyncio.sleep(50)
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
+            new_until = (base_date + datetime.timedelta(days=service["unlimited_days"])).isoformat()
+            await db.execute("UPDATE users SET unlimited_until = ? WHERE user_id = ?", (new_until, user_id))
+        await db.commit()
+    await message.answer(f"✅ Оплата прошла успешно! Активировано: <b>{service['title']}</b>.", parse_mode="HTML")
+@app.on_event("startup")
+async def on_startup():
     await init_db()
-    t1 = asyncio.create_task(dp.start_polling(bot))
-    t2 = asyncio.create_task(daily_morning_broadcaster())
-    yield
-    t1.cancel()
-    t2.cancel()
+    asyncio.create_task(dp.start_polling(bot))
+    asyncio.create_task(daily_broadcast_loop())
 
-app = FastAPI(lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+@app.get("/")
+async def root():
+    return {"status": "running", "app": "Quran & Hijri Daily"}
 
 class ProfileUpdate(BaseModel):
     user_id: int
@@ -227,43 +198,51 @@ class AskRequest(BaseModel):
     user_id: int
     question: str
 
-class WalletUpdate(BaseModel):
-    user_id: int
-    ton_wallet: str
-
 class LikeRequest(BaseModel):
     user_id: int
     post_key: str
 
-class DuaOrderRequest(BaseModel):
+class WalletUpdate(BaseModel):
+    user_id: int
+    ton_wallet: str
+
+class DuaCreateRequest(BaseModel):
     user_id: int
     author_name: str
     target_name: str
     situation: str
     tier: str
 
-@app.get("/")
-async def healthcheck():
-    return {"status": "running", "app": "Quran & Hijri Daily"}
-
 @app.get("/api/init/{user_id}")
-async def get_user_state(user_id: int, lang: str = "ru"):
+async def api_init(user_id: int, lang: str = "ru"):
     today_str = datetime.date.today().isoformat()
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         user = await (await db.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))).fetchone()
         if not user:
-            await db.execute("INSERT INTO users (user_id, lang, internal_stars, daily_free_left, last_active_date) VALUES (?, ?, 10, ?, ?)", (user_id, lang, DAILY_FREE_LIMIT, today_str))
+            await db.execute("INSERT INTO users (user_id, lang, internal_stars, daily_free_left, last_free_reset, last_daily_bonus) VALUES (?, ?, 10, 3, ?, ?)", (user_id, lang, today_str, today_str))
             await db.commit()
             user = await (await db.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))).fetchone()
-        elif user["last_active_date"] != today_str:
-            await db.execute("UPDATE users SET internal_stars = internal_stars + 10, daily_free_left = ?, last_active_date = ? WHERE user_id = ?", (DAILY_FREE_LIMIT, today_str, user_id))
-            await db.commit()
-            user = await (await db.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))).fetchone()
+        else:
+            updates, params = [], []
+            if user["last_free_reset"] != today_str:
+                updates.append("daily_free_left = 3, last_free_reset = ?")
+                params.extend([today_str])
+            if user["last_daily_bonus"] != today_str:
+                updates.append("internal_stars = internal_stars + 10, last_daily_bonus = ?")
+                params.extend([today_str])
+            if updates:
+                params.append(user_id)
+                await db.execute(f"UPDATE users SET {', '.join(updates)} WHERE user_id = ?", tuple(params))
+                await db.commit()
+                user = await (await db.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))).fetchone()
 
-    daily_card = get_daily_content(lang_code=user["lang"], day_offset=user["day_offset"])
-    return {"profile": dict(user), "daily_card": daily_card}
-
+        daily_card = get_daily_content(user["lang"] or lang, user["day_offset"] or 0)
+        liked_row = await (await db.execute("SELECT 1 FROM post_likes WHERE post_key = ? AND user_id = ?", (today_str, user_id))).fetchone()
+        likes_count = (await (await db.execute("SELECT COUNT(*) FROM post_likes WHERE post_key = ?", (today_str,))).fetchone())[0]
+        daily_card["is_liked"] = bool(liked_row)
+        daily_card["likes_total"] = 128 + likes_count
+        return {"profile": dict(user), "daily_card": daily_card}
 @app.post("/api/profile")
 async def update_profile(data: ProfileUpdate):
     async with aiosqlite.connect(DB_PATH) as db:
@@ -274,7 +253,12 @@ async def update_profile(data: ProfileUpdate):
 @app.post("/api/wallet")
 async def save_wallet(data: WalletUpdate):
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE users SET ton_wallet = ?, internal_stars = internal_stars + 50 WHERE user_id = ?", (data.ton_wallet, data.user_id))
+        db.row_factory = aiosqlite.Row
+        user = await (await db.execute("SELECT ton_wallet FROM users WHERE user_id = ?", (data.user_id,))).fetchone()
+        if user and not user["ton_wallet"]:
+            await db.execute("UPDATE users SET ton_wallet = ?, internal_stars = internal_stars + 50 WHERE user_id = ?", (data.ton_wallet, data.user_id))
+        else:
+            await db.execute("UPDATE users SET ton_wallet = ? WHERE user_id = ?", (data.ton_wallet, data.user_id))
         await db.commit()
     return {"status": "ok"}
 
@@ -291,7 +275,7 @@ async def toggle_like(data: LikeRequest):
             liked, bonus = True, 5
         await db.commit()
         total = (await (await db.execute("SELECT COUNT(*) FROM post_likes WHERE post_key = ?", (data.post_key,))).fetchone())[0]
-    return {"liked": liked, "total_likes": total, "bonus_added": bonus}
+    return {"liked": liked, "total_likes": 128 + total, "bonus_added": bonus}
 
 @app.post("/api/ask")
 async def ask_mentor_endpoint(data: AskRequest):
@@ -325,32 +309,36 @@ async def create_service_invoice(user_id: int, service_id: str):
     service = SERVICES_CATALOG.get(service_id)
     if not service:
         raise HTTPException(status_code=404, detail="Service not found")
-    link = await bot.create_invoice_link(title=service["title"], description=service["description"], payload=service_id, provider_token="", currency="XTR", prices=[LabeledPrice(label=service["title"], amount=service["stars"])])
+    link = await bot.create_invoice_link(title=service["title"], description=service["description"], payload=service_id, currency="XTR", prices=[LabeledPrice(label=service["title"], amount=service["stars"])])
     return {"invoice_link": link}
 
 @app.post("/api/dua/create")
-async def create_dua_order(data: DuaOrderRequest):
+async def create_dua_request(data: DuaCreateRequest):
     service = SERVICES_CATALOG.get(data.tier)
     if not service:
-        raise HTTPException(status_code=404, detail="Tariff not found")
+        raise HTTPException(status_code=400, detail="Invalid tier")
     async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute("INSERT INTO dua_wall (user_id, author_name, target_name, request_text, is_pinned) VALUES (?, ?, ?, ?, 0)", (data.user_id, data.author_name, data.target_name, data.situation))
-        order_id = cur.lastrowid
+        cur = await db.execute("INSERT INTO dua_requests (user_id, author_name, target_name, request_text, tier, status) VALUES (?, ?, ?, ?, ?, 'pending_payment')", (data.user_id, data.author_name, data.target_name, data.situation, data.tier))
+        dua_id = cur.lastrowid
         await db.commit()
-    link = await bot.create_invoice_link(title=service["title"], description=f"Молитва: {data.target_name}", payload=f"dua_order:{order_id}:{data.tier}", provider_token="", currency="XTR", prices=[LabeledPrice(label=service["title"], amount=service["stars"])])
-    return {"invoice_link": link}
+    link = await bot.create_invoice_link(title=service["title"], description=service["description"], payload=f"dua:{dua_id}:{data.tier}", currency="XTR", prices=[LabeledPrice(label=service["title"], amount=service["stars"])])
+    return {"invoice_link": link, "dua_id": dua_id}
 
 @app.get("/api/dua/wall")
 async def get_dua_wall():
+    today_str = datetime.date.today().isoformat()
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
-        rows = await (await db.execute("SELECT id, author_name, target_name, request_text, ameen_count FROM dua_wall WHERE is_pinned = 1 ORDER BY id DESC LIMIT 20")).fetchall()
+        rows = await (await db.execute("SELECT id, author_name, target_name, request_text, ameen_count, created_at FROM dua_requests WHERE status = 'active' AND tier = 'dua_community' AND expires_at >= ? ORDER BY id DESC LIMIT 30", (today_str,))).fetchall()
     return {"items": [dict(r) for r in rows]}
 
 @app.post("/api/dua/ameen/{dua_id}/{user_id}")
 async def say_ameen(dua_id: int, user_id: int):
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE dua_wall SET ameen_count = ameen_count + 1 WHERE id = ?", (dua_id,))
-        await db.execute("UPDATE users SET internal_stars = internal_stars + 5 WHERE user_id = ?", (user_id,))
-        await db.commit()
-    return {"status": "ok", "bonus": 5}
+        exists = await (await db.execute("SELECT 1 FROM dua_ameens WHERE dua_id = ? AND user_id = ?", (dua_id, user_id))).fetchone()
+        if not exists:
+            await db.execute("INSERT INTO dua_ameens (dua_id, user_id) VALUES (?, ?)", (dua_id, user_id))
+            await db.execute("UPDATE dua_requests SET ameen_count = ameen_count + 1 WHERE id = ?", (dua_id,))
+            await db.execute("UPDATE users SET internal_stars = internal_stars + 5 WHERE user_id = ?", (user_id,))
+            await db.commit()
+    return {"status": "ok"}
