@@ -34,12 +34,12 @@ def call_gemini_direct(prompt: str, system_prompt: str = "") -> str:
         url = f"https://{host}/v1beta/models/{model_name}:generateContent?key={GEMINI_KEY}"
         payload = {
             "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.4, "maxOutputTokens": 900}
+            "generationConfig": {"temperature": 0.4, "maxOutputTokens": 2500}
         }
         if system_prompt:
             payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
         try:
-            res = requests.post(url, json=payload, timeout=12)
+            res = requests.post(url, json=payload, timeout=18)
             data = res.json()
             if res.status_code == 200 and "candidates" in data:
                 return data["candidates"][0]["content"]["parts"][0]["text"]
