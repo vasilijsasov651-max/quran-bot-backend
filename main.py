@@ -39,6 +39,7 @@ SERVICES_CATALOG = {
         "stars": 33, "bonus_stars": 40, "add_questions": 0, "unlimited_days": 0
     }
 }
+
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 dp.include_router(admin_router)
@@ -51,6 +52,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
 
 async def init_db():
     async with aiosqlite.connect(DB_PATH) as db:
@@ -67,7 +69,9 @@ async def init_db():
                 last_daily_bonus TEXT DEFAULT '',
                 paid_questions_left INTEGER DEFAULT 0,
                 unlimited_until TEXT DEFAULT '',
-                ton_wallet TEXT DEFAULT ''
+                ton_wallet TEXT DEFAULT '',
+                referred_by INTEGER DEFAULT 0,
+                wallet_bonus_claimed INTEGER DEFAULT 0
             )
         """)
         await db.execute("CREATE TABLE IF NOT EXISTS chat_history (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, question TEXT, answer TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
@@ -88,7 +92,77 @@ async def init_db():
             )
         """)
         await db.execute("CREATE TABLE IF NOT EXISTS dua_ameens (dua_id INTEGER, user_id INTEGER, PRIMARY KEY (dua_id, user_id))")
+
+        # Миграция для уже существующей базы
+        for sql in (
+            "ALTER TABLE users ADD COLUMN referred_by INTEGER DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN wallet_bonus_claimed INTEGER DEFAULT 0",
+        ):
+            try:
+                await db.execute(sql)
+            except Exception:
+                pass
+
+        # Если кошелёк уже был привязан до обновления — бонус +200 считаем уже использованным
+        await db.execute(
+            "UPDATE users SET wallet_bonus_claimed = 1 "
+            "WHERE ton_wallet IS NOT NULL AND ton_wallet != '' AND wallet_bonus_claimed = 0"
+        )
         await db.commit()
+
+
+async def notify_referrer(referrer_id: int):
+    try:
+        await bot.send_message(
+            referrer_id,
+            "🎉 По вашей ссылке присоединился новый пользователь! Вам начислено +12 ✨"
+        )
+    except Exception:
+        pass
+
+
+async def register_user_with_referral(db, user_id: int, lang: str, start_param: str = ""):
+    """
+    Создаёт нового пользователя, если его ещё нет.
+    Если в start_param есть ref_<id> и реферер существует — начисляет ему +12 ✨.
+    Возвращает (user_row, rewarded_referrer_id).
+    """
+    db.row_factory = aiosqlite.Row
+    today_str = datetime.date.today().isoformat()
+
+    user = await (await db.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))).fetchone()
+    if user:
+        return user, 0
+
+    ref_id = 0
+    start_param = (start_param or "").strip()
+    if start_param.startswith("ref_"):
+        try:
+            cand = int(start_param.replace("ref_", "", 1))
+            if cand > 0 and cand != user_id:
+                ref_exists = await (await db.execute("SELECT 1 FROM users WHERE user_id = ?", (cand,))).fetchone()
+                if ref_exists:
+                    ref_id = cand
+        except ValueError:
+            pass
+
+    await db.execute(
+        "INSERT INTO users (user_id, lang, internal_stars, daily_free_left, last_free_reset, last_daily_bonus, referred_by) "
+        "VALUES (?, ?, 10, 3, ?, ?, ?)",
+        (user_id, lang, today_str, today_str, ref_id),
+    )
+
+    if ref_id:
+        await db.execute(
+            "UPDATE users SET internal_stars = internal_stars + 12 WHERE user_id = ?",
+            (ref_id,),
+        )
+
+    await db.commit()
+    user = await (await db.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))).fetchone()
+    return user, ref_id
+
+
 async def daily_broadcast_loop():
     while True:
         try:
@@ -116,20 +190,34 @@ async def daily_broadcast_loop():
             pass
         await asyncio.sleep(25)
 
+
 @dp.message(Command("start"))
 async def cmd_start(message: Message):
+    parts = (message.text or "").split()
+    start_param = parts[1] if len(parts) > 1 else ""
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        _, ref_id = await register_user_with_referral(db, message.from_user.id, "ru", start_param)
+
+    if ref_id:
+        asyncio.create_task(notify_referrer(ref_id))
+
     kb = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="🌙 Открыть Nur & Quran", web_app=WebAppInfo(url=WEBAPP_URL))
     ]])
     await message.answer(
-        "Ассаляму алейкум! Добро пожаловать в <b>Nur & Quran Daily</b>.\n\nНажмите кнопку ниже, чтобы открыть аят дня, Стену Дуа и задать вопрос Знатоку Корана.",
+        "Ассаляму алейкум! Добро пожаловать в <b>Nur & Quran Daily</b>.\n\n"
+        "Нажмите кнопку ниже, чтобы открыть аят дня, Стену Дуа и задать вопрос Знатоку Корана.",
         parse_mode="HTML",
         reply_markup=kb
     )
 
+
 @dp.pre_checkout_query()
 async def process_pre_checkout(pre_checkout_query: PreCheckoutQuery):
     await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=True)
+
+
 @dp.message(F.successful_payment)
 async def process_successful_payment(message: Message):
     payload = message.successful_payment.invoice_payload
@@ -173,6 +261,8 @@ async def process_successful_payment(message: Message):
             await db.execute("UPDATE users SET unlimited_until = ? WHERE user_id = ?", (new_until, user_id))
         await db.commit()
     await message.answer(f"✅ Оплата прошла успешно! Активировано: <b>{service['title']}</b>.", parse_mode="HTML")
+
+
 async def safe_start_bot():
     if not BOT_TOKEN:
         return
@@ -181,15 +271,18 @@ async def safe_start_bot():
     except Exception as e:
         print(f"Bot polling error: {e}")
 
+
 @app.on_event("startup")
 async def on_startup():
     await init_db()
     asyncio.create_task(safe_start_bot())
     asyncio.create_task(daily_broadcast_loop())
 
+
 @app.get("/")
 async def root():
     return {"status": "running", "app": "Quran & Hijri Daily"}
+
 
 class ProfileUpdate(BaseModel):
     user_id: int
@@ -198,17 +291,21 @@ class ProfileUpdate(BaseModel):
     lang: str
     day_offset: int = 0
 
+
 class AskRequest(BaseModel):
     user_id: int
     question: str
+
 
 class LikeRequest(BaseModel):
     user_id: int
     post_key: str
 
+
 class WalletUpdate(BaseModel):
     user_id: int
     ton_wallet: str
+
 
 class DuaCreateRequest(BaseModel):
     user_id: int
@@ -217,16 +314,18 @@ class DuaCreateRequest(BaseModel):
     situation: str
     tier: str
 
+
 @app.get("/api/init/{user_id}")
-async def api_init(user_id: int, lang: str = "ru"):
+async def api_init(user_id: int, lang: str = "ru", start_param: str = ""):
     today_str = datetime.date.today().isoformat()
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         user = await (await db.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))).fetchone()
+
         if not user:
-            await db.execute("INSERT INTO users (user_id, lang, internal_stars, daily_free_left, last_free_reset, last_daily_bonus) VALUES (?, ?, 10, 3, ?, ?)", (user_id, lang, today_str, today_str))
-            await db.commit()
-            user = await (await db.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))).fetchone()
+            user, ref_id = await register_user_with_referral(db, user_id, lang, start_param)
+            if ref_id:
+                asyncio.create_task(notify_referrer(ref_id))
         else:
             updates, params = [], []
             if user["last_free_reset"] != today_str:
@@ -247,6 +346,8 @@ async def api_init(user_id: int, lang: str = "ru"):
         daily_card["is_liked"] = bool(liked_row)
         daily_card["likes_total"] = 128 + likes_count
         return {"profile": dict(user), "daily_card": daily_card}
+
+
 @app.post("/api/profile")
 async def update_profile(data: ProfileUpdate):
     today_str = datetime.date.today().isoformat()
@@ -256,17 +357,43 @@ async def update_profile(data: ProfileUpdate):
         await db.commit()
     return {"status": "ok"}
 
+
 @app.post("/api/wallet")
 async def save_wallet(data: WalletUpdate):
+    today_str = datetime.date.today().isoformat()
+    bonus = 0
+
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
-        user = await (await db.execute("SELECT ton_wallet FROM users WHERE user_id = ?", (data.user_id,))).fetchone()
-        if user and not user["ton_wallet"]:
-            await db.execute("UPDATE users SET ton_wallet = ?, internal_stars = internal_stars + 50 WHERE user_id = ?", (data.ton_wallet, data.user_id))
+        user = await (await db.execute("SELECT * FROM users WHERE user_id = ?", (data.user_id,))).fetchone()
+
+        if not user:
+            await db.execute(
+                "INSERT INTO users (user_id, lang, internal_stars, daily_free_left, last_free_reset, last_daily_bonus, ton_wallet, wallet_bonus_claimed) "
+                "VALUES (?, 'ru', 10, 3, ?, ?, ?, 1)",
+                (data.user_id, today_str, today_str, data.ton_wallet),
+            )
+            await db.execute(
+                "UPDATE users SET internal_stars = internal_stars + 200 WHERE user_id = ?",
+                (data.user_id,),
+            )
+            bonus = 200
+        elif user["wallet_bonus_claimed"] == 0:
+            await db.execute(
+                "UPDATE users SET ton_wallet = ?, internal_stars = internal_stars + 200, wallet_bonus_claimed = 1 WHERE user_id = ?",
+                (data.ton_wallet, data.user_id),
+            )
+            bonus = 200
         else:
-            await db.execute("UPDATE users SET ton_wallet = ? WHERE user_id = ?", (data.ton_wallet, data.user_id))
+            await db.execute(
+                "UPDATE users SET ton_wallet = ? WHERE user_id = ?",
+                (data.ton_wallet, data.user_id),
+            )
+
         await db.commit()
-    return {"status": "ok"}
+
+    return {"status": "ok", "bonus_added": bonus}
+
 
 @app.post("/api/like")
 async def toggle_like(data: LikeRequest):
@@ -282,6 +409,7 @@ async def toggle_like(data: LikeRequest):
         await db.commit()
         total = (await (await db.execute("SELECT COUNT(*) FROM post_likes WHERE post_key = ?", (data.post_key,))).fetchone())[0]
     return {"liked": liked, "total_likes": 128 + total, "bonus_added": bonus}
+
 
 @app.post("/api/ask")
 async def ask_mentor_endpoint(data: AskRequest):
@@ -310,6 +438,7 @@ async def ask_mentor_endpoint(data: AskRequest):
         await db.commit()
     return {"status": "ok", "answer": answer}
 
+
 @app.post("/api/buy/{user_id}/{service_id}")
 async def create_service_invoice(user_id: int, service_id: str):
     service = SERVICES_CATALOG.get(service_id)
@@ -317,6 +446,7 @@ async def create_service_invoice(user_id: int, service_id: str):
         raise HTTPException(status_code=404, detail="Service not found")
     link = await bot.create_invoice_link(title=service["title"], description=service["description"], payload=service_id, currency="XTR", prices=[LabeledPrice(label=service["title"], amount=service["stars"])])
     return {"invoice_link": link}
+
 
 @app.post("/api/dua/create")
 async def create_dua_request(data: DuaCreateRequest):
@@ -330,6 +460,7 @@ async def create_dua_request(data: DuaCreateRequest):
     link = await bot.create_invoice_link(title=service["title"], description=service["description"], payload=f"dua:{dua_id}:{data.tier}", currency="XTR", prices=[LabeledPrice(label=service["title"], amount=service["stars"])])
     return {"invoice_link": link, "dua_id": dua_id}
 
+
 @app.get("/api/dua/wall")
 async def get_dua_wall():
     today_str = datetime.date.today().isoformat()
@@ -337,6 +468,7 @@ async def get_dua_wall():
         db.row_factory = aiosqlite.Row
         rows = await (await db.execute("SELECT id, author_name, target_name, request_text, ameen_count, created_at FROM dua_requests WHERE status = 'active' AND tier = 'dua_community' AND expires_at >= ? ORDER BY id DESC LIMIT 30", (today_str,))).fetchall()
     return {"items": [dict(r) for r in rows]}
+
 
 @app.post("/api/dua/ameen/{dua_id}/{user_id}")
 async def say_ameen(dua_id: int, user_id: int):
