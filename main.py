@@ -93,7 +93,6 @@ async def init_db():
         """)
         await db.execute("CREATE TABLE IF NOT EXISTS dua_ameens (dua_id INTEGER, user_id INTEGER, PRIMARY KEY (dua_id, user_id))")
 
-        # Миграция для уже существующей базы
         for sql in (
             "ALTER TABLE users ADD COLUMN referred_by INTEGER DEFAULT 0",
             "ALTER TABLE users ADD COLUMN wallet_bonus_claimed INTEGER DEFAULT 0",
@@ -103,7 +102,6 @@ async def init_db():
             except Exception:
                 pass
 
-        # Если кошелёк уже был привязан до обновления — бонус +200 считаем уже использованным
         await db.execute(
             "UPDATE users SET wallet_bonus_claimed = 1 "
             "WHERE ton_wallet IS NOT NULL AND ton_wallet != '' AND wallet_bonus_claimed = 0"
@@ -122,11 +120,6 @@ async def notify_referrer(referrer_id: int):
 
 
 async def register_user_with_referral(db, user_id: int, lang: str, start_param: str = ""):
-    """
-    Создаёт нового пользователя, если его ещё нет.
-    Если в start_param есть ref_<id> и реферер существует — начисляет ему +12 ✨.
-    Возвращает (user_row, rewarded_referrer_id).
-    """
     db.row_factory = aiosqlite.Row
     today_str = datetime.date.today().isoformat()
 
@@ -161,6 +154,20 @@ async def register_user_with_referral(db, user_id: int, lang: str, start_param: 
     await db.commit()
     user = await (await db.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))).fetchone()
     return user, ref_id
+
+
+async def apply_unlimited_days(db, user_id: int, days: int):
+    row = await (await db.execute("SELECT unlimited_until FROM users WHERE user_id = ?", (user_id,))).fetchone()
+    base_date = datetime.date.today()
+    if row and row["unlimited_until"]:
+        try:
+            existing = datetime.date.fromisoformat(row["unlimited_until"])
+            if existing > base_date:
+                base_date = existing
+        except ValueError:
+            pass
+    new_until = (base_date + datetime.timedelta(days=days)).isoformat()
+    await db.execute("UPDATE users SET unlimited_until = ? WHERE user_id = ?", (new_until, user_id))
 
 
 async def daily_broadcast_loop():
@@ -248,17 +255,7 @@ async def process_successful_payment(message: Message):
         db.row_factory = aiosqlite.Row
         await db.execute("UPDATE users SET internal_stars = internal_stars + ?, paid_questions_left = paid_questions_left + ? WHERE user_id = ?", (service["bonus_stars"], service["add_questions"], user_id))
         if service["unlimited_days"] > 0:
-            row = await (await db.execute("SELECT unlimited_until FROM users WHERE user_id = ?", (user_id,))).fetchone()
-            base_date = datetime.date.today()
-            if row and row["unlimited_until"]:
-                try:
-                    existing = datetime.date.fromisoformat(row["unlimited_until"])
-                    if existing > base_date:
-                        base_date = existing
-                except ValueError:
-                    pass
-            new_until = (base_date + datetime.timedelta(days=service["unlimited_days"])).isoformat()
-            await db.execute("UPDATE users SET unlimited_until = ? WHERE user_id = ?", (new_until, user_id))
+            await apply_unlimited_days(db, user_id, service["unlimited_days"])
         await db.commit()
     await message.answer(f"✅ Оплата прошла успешно! Активировано: <b>{service['title']}</b>.", parse_mode="HTML")
 
@@ -440,12 +437,38 @@ async def ask_mentor_endpoint(data: AskRequest):
 
 
 @app.post("/api/buy/{user_id}/{service_id}")
-async def create_service_invoice(user_id: int, service_id: str):
+async def create_service_purchase(user_id: int, service_id: str):
     service = SERVICES_CATALOG.get(service_id)
     if not service:
         raise HTTPException(status_code=404, detail="Service not found")
-    link = await bot.create_invoice_link(title=service["title"], description=service["description"], payload=service_id, currency="XTR", prices=[LabeledPrice(label=service["title"], amount=service["stars"])])
-    return {"invoice_link": link}
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        user = await (await db.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))).fetchone()
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found")
+
+        if (user["internal_stars"] or 0) >= service["stars"]:
+            new_balance = user["internal_stars"] - service["stars"]
+            await db.execute("UPDATE users SET internal_stars = ? WHERE user_id = ?", (new_balance, user_id))
+            if service["unlimited_days"] > 0:
+                await apply_unlimited_days(db, user_id, service["unlimited_days"])
+            await db.commit()
+            return {
+                "status": "paid_internal",
+                "title": service["title"],
+                "spent": service["stars"],
+                "stars_left": new_balance
+            }
+
+    link = await bot.create_invoice_link(
+        title=service["title"],
+        description=service["description"],
+        payload=service_id,
+        currency="XTR",
+        prices=[LabeledPrice(label=service["title"], amount=service["stars"])]
+    )
+    return {"status": "need_invoice", "invoice_link": link}
 
 
 @app.post("/api/dua/create")
@@ -453,12 +476,70 @@ async def create_dua_request(data: DuaCreateRequest):
     service = SERVICES_CATALOG.get(data.tier)
     if not service:
         raise HTTPException(status_code=400, detail="Invalid tier")
+
     async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute("INSERT INTO dua_requests (user_id, author_name, target_name, request_text, tier, status) VALUES (?, ?, ?, ?, ?, 'pending_payment')", (data.user_id, data.author_name, data.target_name, data.situation, data.tier))
+        db.row_factory = aiosqlite.Row
+        user = await (await db.execute("SELECT * FROM users WHERE user_id = ?", (data.user_id,))).fetchone()
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found")
+
+        if (user["internal_stars"] or 0) >= service["stars"]:
+            new_balance = user["internal_stars"] - service["stars"]
+            expires_at = (datetime.date.today() + datetime.timedelta(days=7)).isoformat() if data.tier == "dua_community" else ""
+            cur = await db.execute(
+                "INSERT INTO dua_requests (user_id, author_name, target_name, request_text, tier, status, expires_at) "
+                "VALUES (?, ?, ?, ?, ?, 'active', ?)",
+                (data.user_id, data.author_name, data.target_name, data.situation, data.tier, expires_at),
+            )
+            dua_id = cur.lastrowid
+            await db.execute("UPDATE users SET internal_stars = ? WHERE user_id = ?", (new_balance, data.user_id))
+            await db.commit()
+
+            try:
+                dua_text = await run_in_threadpool(
+                    generate_personal_dua,
+                    data.author_name,
+                    data.target_name,
+                    data.situation,
+                    user["lang"] or "ru",
+                )
+            except Exception as e:
+                print(f"[main] generate_personal_dua error: {e}")
+                dua_text = "🤲 Да одарит вас Аллах благом, терпением и миром. Аминь."
+
+            try:
+                await bot.send_message(
+                    data.user_id,
+                    f"🤲 <b>Ваше личное Дуа готово:</b>\n\n{dua_text}",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+
+            return {
+                "status": "paid_internal",
+                "dua_id": dua_id,
+                "dua_text": dua_text,
+                "spent": service["stars"],
+                "stars_left": new_balance
+            }
+
+        cur = await db.execute(
+            "INSERT INTO dua_requests (user_id, author_name, target_name, request_text, tier, status) "
+            "VALUES (?, ?, ?, ?, ?, 'pending_payment')",
+            (data.user_id, data.author_name, data.target_name, data.situation, data.tier),
+        )
         dua_id = cur.lastrowid
         await db.commit()
-    link = await bot.create_invoice_link(title=service["title"], description=service["description"], payload=f"dua:{dua_id}:{data.tier}", currency="XTR", prices=[LabeledPrice(label=service["title"], amount=service["stars"])])
-    return {"invoice_link": link, "dua_id": dua_id}
+
+    link = await bot.create_invoice_link(
+        title=service["title"],
+        description=service["description"],
+        payload=f"dua:{dua_id}:{data.tier}",
+        currency="XTR",
+        prices=[LabeledPrice(label=service["title"], amount=service["stars"])]
+    )
+    return {"status": "need_invoice", "invoice_link": link, "dua_id": dua_id}
 
 
 @app.get("/api/dua/wall")
@@ -466,7 +547,12 @@ async def get_dua_wall():
     today_str = datetime.date.today().isoformat()
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
-        rows = await (await db.execute("SELECT id, author_name, target_name, request_text, ameen_count, created_at FROM dua_requests WHERE status = 'active' AND tier = 'dua_community' AND expires_at >= ? ORDER BY id DESC LIMIT 30", (today_str,))).fetchall()
+        rows = await (await db.execute(
+            "SELECT id, author_name, target_name, request_text, ameen_count, created_at "
+            "FROM dua_requests WHERE status = 'active' AND tier = 'dua_community' AND expires_at >= ? "
+            "ORDER BY id DESC LIMIT 30",
+            (today_str,)
+        )).fetchall()
     return {"items": [dict(r) for r in rows]}
 
 
