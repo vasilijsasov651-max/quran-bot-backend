@@ -2,6 +2,8 @@ import os
 import json
 import asyncio
 import datetime
+import time
+import hashlib
 import aiosqlite
 from fastapi import FastAPI, HTTPException
 from fastapi.concurrency import run_in_threadpool
@@ -17,10 +19,15 @@ from aiogram.types import (
 from daily_card import get_daily_content
 from quran_mentor import ask_quran_mentor, generate_personal_dua
 from admin_panel import admin_router
+from languages_config import LANGUAGES
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 WEBAPP_URL = os.environ.get("WEBAPP_URL", "https://vercel.app")
 DB_PATH = "quran_app.db"
+
+GEMINI_MAX_RPM = int(os.environ.get("GEMINI_MAX_RPM", "10"))
+GEMINI_MAX_CONCURRENT = int(os.environ.get("GEMINI_MAX_CONCURRENT", "3"))
+QA_CACHE_DAYS = int(os.environ.get("QA_CACHE_DAYS", "30"))
 
 SERVICES_CATALOG = {
     "unlimited_30d": {
@@ -52,6 +59,55 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+class AsyncRateLimiter:
+    def __init__(self, max_calls: int, period: float = 60.0):
+        self.max_calls = max_calls
+        self.period = period
+        self.calls = []
+        self.lock = asyncio.Lock()
+
+    async def acquire(self):
+        while True:
+            async with self.lock:
+                now = time.monotonic()
+                self.calls = [t for t in self.calls if now - t < self.period]
+                if len(self.calls) < self.max_calls:
+                    self.calls.append(now)
+                    return
+                wait = self.period - (now - self.calls[0]) + 0.05
+            print(f"[queue] rate limit {self.max_calls}/{self.period:.0f}s reached, sleeping {wait:.1f}s")
+            await asyncio.sleep(wait)
+
+
+gemini_semaphore = None
+gemini_limiter = None
+
+
+async def call_gemini_queued(func, *args):
+    await gemini_limiter.acquire()
+    async with gemini_semaphore:
+        return await run_in_threadpool(func, *args)
+
+
+def normalize_question(q: str) -> str:
+    return " ".join((q or "").lower().strip().split())
+
+
+def get_age_bucket(age: int) -> str:
+    if age <= 13:
+        return "child"
+    elif age <= 22:
+        return "young"
+    elif age <= 55:
+        return "adult"
+    return "senior"
+
+
+def make_cache_key(question_norm: str, lang: str, age_bucket: str) -> str:
+    raw = f"{lang}|{age_bucket}|{question_norm}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 
 async def init_db():
@@ -92,6 +148,17 @@ async def init_db():
             )
         """)
         await db.execute("CREATE TABLE IF NOT EXISTS dua_ameens (dua_id INTEGER, user_id INTEGER, PRIMARY KEY (dua_id, user_id))")
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS qa_cache (
+                cache_key TEXT PRIMARY KEY,
+                question_norm TEXT,
+                lang TEXT,
+                age_bucket TEXT,
+                cached_name TEXT,
+                answer TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
 
         for sql in (
             "ALTER TABLE users ADD COLUMN referred_by INTEGER DEFAULT 0",
@@ -106,6 +173,13 @@ async def init_db():
             "UPDATE users SET wallet_bonus_claimed = 1 "
             "WHERE ton_wallet IS NOT NULL AND ton_wallet != '' AND wallet_bonus_claimed = 0"
         )
+        try:
+            await db.execute(
+                "DELETE FROM qa_cache WHERE created_at < datetime('now', ?)",
+                (f"-{QA_CACHE_DAYS} days",),
+            )
+        except Exception:
+            pass
         await db.commit()
 
 
@@ -244,7 +318,14 @@ async def process_successful_payment(message: Message):
             await db.commit()
         if dua_row:
             lang = user_row["lang"] if user_row else "ru"
-            dua_text = await run_in_threadpool(generate_personal_dua, dua_row["author_name"], dua_row["target_name"], dua_row["request_text"], lang)
+            try:
+                dua_text = await call_gemini_queued(
+                    generate_personal_dua,
+                    dua_row["author_name"], dua_row["target_name"], dua_row["request_text"], lang
+                )
+            except Exception as e:
+                print(f"[main] dua generation error: {e}")
+                dua_text = "🤲 Да одарит вас Аллах благом, терпением и миром. Аминь."
             await message.answer(f"🤲 <b>Ваше личное Дуа готово:</b>\n\n{dua_text}", parse_mode="HTML")
         return
 
@@ -271,6 +352,9 @@ async def safe_start_bot():
 
 @app.on_event("startup")
 async def on_startup():
+    global gemini_semaphore, gemini_limiter
+    gemini_semaphore = asyncio.Semaphore(GEMINI_MAX_CONCURRENT)
+    gemini_limiter = AsyncRateLimiter(max_calls=GEMINI_MAX_RPM, period=60.0)
     await init_db()
     asyncio.create_task(safe_start_bot())
     asyncio.create_task(daily_broadcast_loop())
@@ -429,7 +513,62 @@ async def ask_mentor_endpoint(data: AskRequest):
                 return {"status": "limit_reached"}
         await db.commit()
 
-    answer = await run_in_threadpool(ask_quran_mentor, user["name"] or "Друг", user["age"], user["lang"], data.question)
+    user_name = user["name"] or "Друг"
+    user_age = user["age"] or 25
+    user_lang = user["lang"] or "ru"
+    age_bucket = get_age_bucket(user_age)
+    q_norm = normalize_question(data.question)
+    cache_key = make_cache_key(q_norm, user_lang, age_bucket)
+
+    answer = None
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cached = await (await db.execute(
+            "SELECT answer, cached_name FROM qa_cache WHERE cache_key = ?",
+            (cache_key,),
+        )).fetchone()
+        if cached and cached["answer"]:
+            answer = cached["answer"]
+            cached_name = cached["cached_name"] or ""
+            if cached_name and cached_name != user_name:
+                lang_info = LANGUAGES.get(user_lang, LANGUAGES["en"])
+                old_greet = f"{lang_info['greeting']}, {cached_name}!"
+                new_greet = f"{lang_info['greeting']}, {user_name}!"
+                if old_greet in answer:
+                    answer = answer.replace(old_greet, new_greet, 1)
+                else:
+                    answer = answer.replace(cached_name, user_name, 1)
+            print(f"[main] cache HIT key={cache_key[:10]}... lang={user_lang} age_bucket={age_bucket}")
+
+    if not answer:
+        try:
+            answer, ok = await call_gemini_queued(
+                ask_quran_mentor,
+                user_name, user_age, user_lang, data.question, True
+            )
+        except Exception as e:
+            print(f"[main] ask error: {e}")
+            ok = False
+            lang_info = LANGUAGES.get(user_lang, LANGUAGES["en"])
+            answer = (
+                f"{lang_info['greeting']}, {user_name}! "
+                "Вспомни слова Всевышнего (Коран, 3:134): «...которые сдерживают гнев и прощают людей. "
+                "Поистине, Аллах любит творящих добро»."
+            )
+
+        if ok and answer:
+            try:
+                async with aiosqlite.connect(DB_PATH) as db:
+                    await db.execute(
+                        "INSERT OR REPLACE INTO qa_cache (cache_key, question_norm, lang, age_bucket, cached_name, answer) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (cache_key, q_norm, user_lang, age_bucket, user_name, answer),
+                    )
+                    await db.commit()
+                print(f"[main] cache SAVE key={cache_key[:10]}... chars={len(answer)}")
+            except Exception as e:
+                print(f"[main] cache save error: {e}")
+
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("INSERT INTO chat_history (user_id, question, answer) VALUES (?, ?, ?)", (data.user_id, data.question, answer))
         await db.commit()
@@ -496,12 +635,9 @@ async def create_dua_request(data: DuaCreateRequest):
             await db.commit()
 
             try:
-                dua_text = await run_in_threadpool(
+                dua_text = await call_gemini_queued(
                     generate_personal_dua,
-                    data.author_name,
-                    data.target_name,
-                    data.situation,
-                    user["lang"] or "ru",
+                    data.author_name, data.target_name, data.situation, user["lang"] or "ru"
                 )
             except Exception as e:
                 print(f"[main] generate_personal_dua error: {e}")
