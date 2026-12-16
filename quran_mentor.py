@@ -34,64 +34,84 @@ def search_quran_verses(query: str, lang_code: str) -> str:
     return "Используй только общеизвестные точные аяты с проверенной нумерацией."
 
 
-def call_gemini_direct(prompt: str, system_prompt: str = "", max_tokens: int = 2048) -> str:
+def _request_gemini(model_name: str, payload: dict):
     host = "generativelanguage.googleapis.com"
+    url = f"https://{host}/v1beta/models/{model_name}:generateContent?key={GEMINI_KEY}"
+    res = requests.post(url, json=payload, timeout=25)
+    try:
+        data = res.json()
+    except Exception:
+        data = {}
+    return res.status_code, data
+
+
+def call_gemini_direct(prompt: str, system_prompt: str = "", max_tokens: int = 2048) -> str:
+    models = [
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-2.0-flash",
+        "gemini-3-flash-preview",
+    ]
     last_err = "Нет ответа от API"
 
-    for model_name in ["gemini-2.5-flash", "gemini-2.5-flash-lite"]:
-        url = f"https://{host}/v1beta/models/{model_name}:generateContent?key={GEMINI_KEY}"
-        gen_config = {
-            "temperature": 0.4,
-            "maxOutputTokens": max_tokens,
-            "thinkingConfig": {"thinkingBudget": 0},
-        }
-
-        payload = {
+    for model_name in models:
+        base_payload = {
             "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": gen_config,
+            "generationConfig": {
+                "temperature": 0.4,
+                "maxOutputTokens": max_tokens,
+            },
         }
         if system_prompt:
-            payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
+            base_payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
 
-        try:
-            res = requests.post(url, json=payload, timeout=25)
-            data = res.json()
+        variants = [base_payload]
 
-            if res.status_code != 200 or "candidates" not in data:
-                last_err = f"[{model_name}] " + data.get("error", {}).get("message", str(res.status_code))
-                continue
+        if "2.5" in model_name:
+            with_thinking_off = {
+                **base_payload,
+                "generationConfig": {
+                    **base_payload["generationConfig"],
+                    "thinkingConfig": {"thinkingBudget": 0},
+                },
+            }
+            variants.insert(0, with_thinking_off)
 
-            cand = data["candidates"][0]
-            finish_reason = cand.get("finishReason", "UNKNOWN")
-            usage = data.get("usageMetadata", {})
+        for payload in variants:
+            try:
+                status_code, data = _request_gemini(model_name, payload)
 
-            parts = cand.get("content", {}).get("parts", [])
-            text = "".join(p.get("text", "") for p in parts if p.get("text")).strip()
+                if status_code != 200 or "candidates" not in data:
+                    err_msg = data.get("error", {}).get("message", str(status_code))
+                    last_err = f"[{model_name}] {status_code}: {err_msg}"
+                    print(f"[quran_mentor] API fail: {last_err}")
+                    continue
 
-            print(
-                f"[quran_mentor] {model_name} | finishReason={finish_reason} | "
-                f"thoughts={usage.get('thoughtsTokenCount', 0)} | "
-                f"output={usage.get('candidatesTokenCount', 0)} | chars={len(text)}"
-            )
+                cand = data["candidates"][0]
+                finish_reason = cand.get("finishReason", "UNKNOWN")
+                usage = data.get("usageMetadata", {})
+                parts = cand.get("content", {}).get("parts", [])
+                text = "".join(p.get("text", "") for p in parts if p.get("text")).strip()
 
-            # Если фильтр безопасности заблокировал — пробуем следующую модель
-            if finish_reason in ("SAFETY", "PROHIBITED_CONTENT", "RECITATION", "BLOCKLIST"):
-                last_err = f"[{model_name}] Filtered by safety: {finish_reason}"
-                continue
+                print(
+                    f"[quran_mentor] OK {model_name} | finishReason={finish_reason} | "
+                    f"thoughts={usage.get('thoughtsTokenCount', 0)} | "
+                    f"output={usage.get('candidatesTokenCount', 0)} | chars={len(text)}"
+                )
 
-            if not text:
-                last_err = f"[{model_name}] Empty text, finishReason={finish_reason}"
-                continue
+                if finish_reason in ("SAFETY", "PROHIBITED_CONTENT", "RECITATION", "BLOCKLIST"):
+                    last_err = f"[{model_name}] Filtered by safety: {finish_reason}"
+                    continue
 
-            # Даже если MAX_TOKENS, но текст содержательный — отдаём его, а не шаблон
-            if finish_reason == "MAX_TOKENS" and len(text) < 100:
-                last_err = f"[{model_name}] Too short + MAX_TOKENS"
-                continue
+                if not text:
+                    last_err = f"[{model_name}] Empty text, finishReason={finish_reason}"
+                    continue
 
-            return text
+                return text
 
-        except Exception as e:
-            last_err = f"[{model_name}] {str(e)}"
+            except Exception as e:
+                last_err = f"[{model_name}] {str(e)}"
+                print(f"[quran_mentor] Exception: {last_err}")
 
     raise RuntimeError(last_err)
 
