@@ -34,10 +34,10 @@ def search_quran_verses(query: str, lang_code: str) -> str:
     return "Используй только общеизвестные точные аяты с проверенной нумерацией."
 
 
-def _request_gemini(model_name: str, payload: dict):
+def _post_gemini(model_name: str, payload: dict):
     host = "generativelanguage.googleapis.com"
     url = f"https://{host}/v1beta/models/{model_name}:generateContent?key={GEMINI_KEY}"
-    res = requests.post(url, json=payload, timeout=25)
+    res = requests.post(url, json=payload, timeout=30)
     try:
         data = res.json()
     except Exception:
@@ -45,14 +45,16 @@ def _request_gemini(model_name: str, payload: dict):
     return res.status_code, data
 
 
-def call_gemini_direct(prompt: str, system_prompt: str = "", max_tokens: int = 2048) -> str:
+def call_gemini_direct(prompt: str, system_prompt: str = "", max_tokens: int = 4096) -> str:
     models = [
         "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
         "gemini-2.0-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-1.5-flash",
         "gemini-3-flash-preview",
     ]
     last_err = "Нет ответа от API"
+    best_truncated = ""
 
     for model_name in models:
         base_payload = {
@@ -66,24 +68,23 @@ def call_gemini_direct(prompt: str, system_prompt: str = "", max_tokens: int = 2
             base_payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
 
         variants = [base_payload]
-
         if "2.5" in model_name:
-            with_thinking_off = {
+            thinking_off = {
                 **base_payload,
                 "generationConfig": {
                     **base_payload["generationConfig"],
                     "thinkingConfig": {"thinkingBudget": 0},
                 },
             }
-            variants.insert(0, with_thinking_off)
+            variants.insert(0, thinking_off)
 
         for payload in variants:
             try:
-                status_code, data = _request_gemini(model_name, payload)
+                status_code, data = _post_gemini(model_name, payload)
 
                 if status_code != 200 or "candidates" not in data:
-                    err_msg = data.get("error", {}).get("message", str(status_code))
-                    last_err = f"[{model_name}] {status_code}: {err_msg}"
+                    err = data.get("error", {}).get("message", str(status_code))
+                    last_err = f"[{model_name}] {status_code}: {err}"
                     print(f"[quran_mentor] API fail: {last_err}")
                     continue
 
@@ -100,11 +101,17 @@ def call_gemini_direct(prompt: str, system_prompt: str = "", max_tokens: int = 2
                 )
 
                 if finish_reason in ("SAFETY", "PROHIBITED_CONTENT", "RECITATION", "BLOCKLIST"):
-                    last_err = f"[{model_name}] Filtered by safety: {finish_reason}"
+                    last_err = f"[{model_name}] Filtered: {finish_reason}"
                     continue
 
                 if not text:
-                    last_err = f"[{model_name}] Empty text, finishReason={finish_reason}"
+                    last_err = f"[{model_name}] Empty text"
+                    continue
+
+                if finish_reason == "MAX_TOKENS":
+                    print(f"[quran_mentor] MAX_TOKENS on {model_name}, trying next model...")
+                    if len(text) > len(best_truncated):
+                        best_truncated = text
                     continue
 
                 return text
@@ -113,10 +120,12 @@ def call_gemini_direct(prompt: str, system_prompt: str = "", max_tokens: int = 2
                 last_err = f"[{model_name}] {str(e)}"
                 print(f"[quran_mentor] Exception: {last_err}")
 
+    if best_truncated:
+        return best_truncated
     raise RuntimeError(last_err)
 
 
-def ask_quran_mentor(user_name: str, user_age: int, lang_code: str, user_question: str) -> str:
+def ask_quran_mentor(user_name: str, user_age: int, lang_code: str, user_question: str, return_status: bool = False):
     lang_info = LANGUAGES.get(lang_code, LANGUAGES["en"])
     verses_context = search_quran_verses(user_question, lang_code)
     age_instruction = get_age_persona(user_age)
@@ -133,7 +142,7 @@ def ask_quran_mentor(user_name: str, user_age: int, lang_code: str, user_questio
 4. Призывай к миру, терпению, сдержанности, отказу от насилия, целомудрию и благому нраву.
 5. Если вопрос касается интимных/запретных тем — отвечай достойно, без осуждения, но ясно указывай на греховность/опасность поступка и предлагай благочестивую альтернативу (пост, дуа, отстранение от соблазна).
 6. Структура: Приветствие и эмпатия -> Духовный совет -> 1-2 аята с пояснением -> Короткое дуа.
-7. ОБЪЁМ: Строго 100–150 слов, 3 коротких абзаца. Заверши мысль полностью.
+7. ОБЪЁМ: Строго 120–150 слов, 3 коротких абзаца. Обязательно закончи мысль полностью и поставь точку в конце.
 """.strip()
 
     fallback = (
@@ -144,10 +153,15 @@ def ask_quran_mentor(user_name: str, user_age: int, lang_code: str, user_questio
     )
 
     try:
-        raw_answer = call_gemini_direct(user_question, system_prompt, max_tokens=2048)
-        return raw_answer.strip()
+        raw_answer = call_gemini_direct(user_question, system_prompt, max_tokens=4096)
+        text = raw_answer.strip()
+        if return_status:
+            return text, True
+        return text
     except Exception as e:
         print(f"[quran_mentor] Fallback error: {e}")
+        if return_status:
+            return fallback, False
         return fallback
 
 
@@ -159,4 +173,4 @@ def generate_personal_dua(user_name: str, target_name: str, situation: str, lang
 ОБЪЁМ: Компактно (до 150 слов), чтобы удобно читалось с телефона.
 Структура: 1. Кораническое дуа (сура и аят). 2. Текст Дуа на арабском. 3. Транскрипция буквами языка {lang_info['name']}. 4. Перевод смысла. 5. Короткое наставление (1–2 предложения).
 """.strip()
-    return call_gemini_direct(dua_prompt, max_tokens=2048)
+    return call_gemini_direct(dua_prompt, max_tokens=4096)
