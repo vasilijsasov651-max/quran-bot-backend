@@ -16,13 +16,17 @@ def get_age_persona(age: int) -> str:
 
 def search_quran_verses(query: str, lang_code: str) -> str:
     url = "https://" + "api.quran" + ".com/api/v4/search"
-    params = {"q": query, "size": 3, "language": lang_code}
+    search_lang = lang_code if lang_code in ("ru", "en", "ar", "tr", "id", "ur", "fa", "bn") else "en"
+    params = {"q": query, "size": 3, "language": search_lang}
     try:
-        response = requests.get(url, params=params, timeout=3)
+        response = requests.get(url, params=params, timeout=5)
         if response.status_code == 200:
             results = response.json().get("search", {}).get("results", [])
             if results:
-                return "\n".join([f"- Аят {r.get('verse_key')}: «{r.get('text', '').replace('<em>', '').replace('</em>', '')}»" for r in results])
+                return "\n".join([
+                    f"- Аят {r.get('verse_key')}: «{r.get('text', '').replace('<em>', '').replace('</em>', '')}»"
+                    for r in results
+                ])
     except Exception:
         pass
     return "Используй только общеизвестные точные аяты с проверенной нумерацией."
@@ -42,6 +46,7 @@ def call_gemini_direct(prompt: str, system_prompt: str = "") -> str:
             res = requests.post(url, json=payload, timeout=18)
             data = res.json()
             if res.status_code == 200 and "candidates" in data:
+                print(f"[quran_mentor] Успешный ответ от {model_name}")
                 return data["candidates"][0]["content"]["parts"][0]["text"]
             last_err = f"[{model_name}] " + data.get("error", {}).get("message", str(res.status_code))
         except Exception as e:
@@ -64,18 +69,20 @@ def ask_quran_mentor(user_name: str, user_age: int, lang_code: str, user_questio
 3. Всегда указывай суру и номер аята. Никогда не придумывай несуществующие аяты.
 4. Призывай к миру, терпению, сдержанности, отказу от насилия и благому нраву.
 5. Структура: Приветствие и эмпатия -> Духовный совет -> 1-2 аята с пояснением -> Короткое дуа.
+6. ОБЪЁМ: Пиши ёмко и удобно для чтения с экрана телефона — 140–180 слов, разбивай на короткие абзацы по 2–3 предложения, без длинных вступлений.
 """.strip()
 
     try:
         return call_gemini_direct(user_question, system_prompt)
     except Exception as e:
-        return f"{lang_info['greeting']}, {user_name}! Вспомни слова Всевышнего (Коран, 3:134): «...которые сдерживают гнев и прощают людей. Поистине, Аллах любит творящих добро».\n\n(Деталь: {str(e)[:140]})"
+        print(f"[quran_mentor] Fallback error: {e}")
+        return f"{lang_info['greeting']}, {user_name}! Вспомни слова Всевышнего (Коран, 3:134): «...которые сдерживают гнев и прощают людей. Поистине, Аллах любит творящих добро»."
 
 def generate_personal_dua(user_name: str, target_name: str, situation: str, lang_code: str) -> str:
     lang_info = LANGUAGES.get(lang_code, LANGUAGES["en"])
     dua_prompt = f"""
 Составь искреннее Дуа (мольбу) по Корану и Сунне на языке {lang_info['name']}.
 Заказчик: {user_name}. За кого: {target_name}. Просьба: {situation}.
-Структура: 1. Кораническое дуа (сура и аят). 2. Текст Дуа на арабском. 3. Транскрипция буквами языка {lang_info['name']}. 4. Перевод смысла. 5. Короткое наставление.
+Структура: 1. Кораническое дуа (сура и аят). 2. Текст Дуа на арабском. 3. Транскрипция буквами языка {lang_info['name']}. 4. Перевод смысла. 5. Короткое наставление (1–2 предложения).
 """.strip()
     return call_gemini_direct(dua_prompt)
