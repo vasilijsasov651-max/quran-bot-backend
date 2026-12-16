@@ -2,7 +2,17 @@ import os
 import requests
 from languages_config import LANGUAGES
 
-GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GROQ_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+OPENROUTER_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
+CF_ACCOUNT_ID = os.environ.get("CF_ACCOUNT_ID", "").strip()
+CF_API_TOKEN = os.environ.get("CF_API_TOKEN", "").strip()
+SCALEWAY_KEY = os.environ.get("SCALEWAY_API_KEY", "").strip()
+
+FALLBACK_TEXTS = {
+    "ru": "Вспомни слова Всевышнего (Коран, 3:134): «...которые сдерживают гнев и прощают людей. Поистине, Аллах любит творящих добро». Береги себя от запретного, направь силы на благое и уповай на Аллаха.",
+    "en": "Remember the words of Allah (Quran 3:134): «...who restrain anger and pardon people. Indeed, Allah loves the doers of good.» Guard yourself from what is forbidden, do good, and trust in Allah.",
+    "ar": "تذكر قول الله تعالى (آل عمران 134): «والكاظمين الغيظ والعافين عن الناس والله يحب المحسنين». احفظ نفسك عما حرم الله، واجتهد في الخير، وتوكل على الله.",
+}
 
 
 def get_age_persona(age: int) -> str:
@@ -21,7 +31,7 @@ def search_quran_verses(query: str, lang_code: str) -> str:
     search_lang = lang_code if lang_code in ("ru", "en", "ar", "tr", "id", "ur", "fa", "bn") else "en"
     params = {"q": query, "size": 3, "language": search_lang}
     try:
-        response = requests.get(url, params=params, timeout=5)
+        response = requests.get(url, params=params, timeout=4)
         if response.status_code == 200:
             results = response.json().get("search", {}).get("results", [])
             if results:
@@ -34,95 +44,167 @@ def search_quran_verses(query: str, lang_code: str) -> str:
     return "Используй только общеизвестные точные аяты с проверенной нумерацией."
 
 
-def _post_gemini(model_name: str, payload: dict):
-    host = "generativelanguage.googleapis.com"
-    url = f"https://{host}/v1beta/models/{model_name}:generateContent?key={GEMINI_KEY}"
-    res = requests.post(url, json=payload, timeout=30)
-    try:
-        data = res.json()
-    except Exception:
-        data = {}
-    return res.status_code, data
+def _openai_call(url: str, api_key: str, model: str, system_prompt: str, user_prompt: str, max_tokens: int = 1024, extra_headers: dict = None) -> str:
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    if extra_headers:
+        headers.update(extra_headers)
+
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt or ""},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": 0.4,
+        "max_tokens": max_tokens,
+    }
+
+    res = requests.post(url, json=payload, headers=headers, timeout=30)
+    data = res.json()
+
+    if res.status_code != 200 or "choices" not in data:
+        err = data.get("error", {})
+        msg = err.get("message", str(res.status_code)) if isinstance(err, dict) else str(res.status_code)
+        raise RuntimeError(f"{model} [{res.status_code}]: {msg}")
+
+    choice = data["choices"][0]
+    text = (choice.get("message", {}).get("content") or "").strip()
+    finish = choice.get("finish_reason", "stop")
+
+    if not text:
+        raise RuntimeError(f"{model}: empty response")
+    if finish == "length":
+        raise RuntimeError(f"{model}: truncated (length)")
+    return text
 
 
-def call_gemini_direct(prompt: str, system_prompt: str = "", max_tokens: int = 4096) -> str:
-    models = [
-        "gemini-2.5-flash",
-        "gemini-2.0-flash",
-        "gemini-2.5-flash-lite",
-        "gemini-1.5-flash",
-        "gemini-3-flash-preview",
-    ]
-    last_err = "Нет ответа от API"
-    best_truncated = ""
-
-    for model_name in models:
-        base_payload = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {
-                "temperature": 0.4,
-                "maxOutputTokens": max_tokens,
-            },
-        }
-        if system_prompt:
-            base_payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
-
-        variants = [base_payload]
-        if "2.5" in model_name:
-            thinking_off = {
-                **base_payload,
-                "generationConfig": {
-                    **base_payload["generationConfig"],
-                    "thinkingConfig": {"thinkingBudget": 0},
-                },
-            }
-            variants.insert(0, thinking_off)
-
-        for payload in variants:
-            try:
-                status_code, data = _post_gemini(model_name, payload)
-
-                if status_code != 200 or "candidates" not in data:
-                    err = data.get("error", {}).get("message", str(status_code))
-                    last_err = f"[{model_name}] {status_code}: {err}"
-                    print(f"[quran_mentor] API fail: {last_err}")
-                    continue
-
-                cand = data["candidates"][0]
-                finish_reason = cand.get("finishReason", "UNKNOWN")
-                usage = data.get("usageMetadata", {})
-                parts = cand.get("content", {}).get("parts", [])
-                text = "".join(p.get("text", "") for p in parts if p.get("text")).strip()
-
-                print(
-                    f"[quran_mentor] OK {model_name} | finishReason={finish_reason} | "
-                    f"thoughts={usage.get('thoughtsTokenCount', 0)} | "
-                    f"output={usage.get('candidatesTokenCount', 0)} | chars={len(text)}"
-                )
-
-                if finish_reason in ("SAFETY", "PROHIBITED_CONTENT", "RECITATION", "BLOCKLIST"):
-                    last_err = f"[{model_name}] Filtered: {finish_reason}"
-                    continue
-
-                if not text:
-                    last_err = f"[{model_name}] Empty text"
-                    continue
-
-                if finish_reason == "MAX_TOKENS":
-                    print(f"[quran_mentor] MAX_TOKENS on {model_name}, trying next model...")
-                    if len(text) > len(best_truncated):
-                        best_truncated = text
-                    continue
-
-                return text
-
-            except Exception as e:
-                last_err = f"[{model_name}] {str(e)}"
-                print(f"[quran_mentor] Exception: {last_err}")
-
-    if best_truncated:
-        return best_truncated
+def call_groq(system_prompt: str, user_prompt: str) -> str:
+    if not GROQ_KEY:
+        raise RuntimeError("GROQ_API_KEY not set")
+    models = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
+    last_err = "no models"
+    for m in models:
+        try:
+            return _openai_call(
+                "https://api.groq.com/openai/v1/chat/completions",
+                GROQ_KEY,
+                m,
+                system_prompt,
+                user_prompt,
+                max_tokens=1024,
+            )
+        except Exception as e:
+            last_err = str(e)
+            print(f"[quran_mentor] Groq {m} fail: {e}")
     raise RuntimeError(last_err)
+
+
+def call_openrouter(system_prompt: str, user_prompt: str) -> str:
+    if not OPENROUTER_KEY:
+        raise RuntimeError("OPENROUTER_API_KEY not set")
+    models = [
+        "google/gemma-3-27b-it:free",
+        "qwen/qwen-2.5-72b-instruct:free",
+        "meta-llama/llama-3.3-70b-instruct:free",
+    ]
+    last_err = "no models"
+    for m in models:
+        try:
+            return _openai_call(
+                "https://openrouter.ai/api/v1/chat/completions",
+                OPENROUTER_KEY,
+                m,
+                system_prompt,
+                user_prompt,
+                max_tokens=1024,
+                extra_headers={
+                    "HTTP-Referer": "https://t.me/nur_quran_daily_bot",
+                    "X-Title": "Nur & Quran Daily",
+                },
+            )
+        except Exception as e:
+            last_err = str(e)
+            print(f"[quran_mentor] OpenRouter {m} fail: {e}")
+    raise RuntimeError(last_err)
+
+
+def call_cloudflare(system_prompt: str, user_prompt: str) -> str:
+    if not CF_ACCOUNT_ID or not CF_API_TOKEN:
+        raise RuntimeError("Cloudflare env not set")
+    models = [
+        "@cf/meta/llama-3.3-70b-instruct",
+        "@cf/meta/llama-3.1-8b-instruct",
+    ]
+    last_err = "no models"
+    for m in models:
+        try:
+            url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/{m}"
+            headers = {"Authorization": f"Bearer {CF_API_TOKEN}", "Content-Type": "application/json"}
+            payload = {
+                "messages": [
+                    {"role": "system", "content": system_prompt or ""},
+                    {"role": "user", "content": user_prompt},
+                ]
+            }
+            res = requests.post(url, json=payload, headers=headers, timeout=35)
+            data = res.json()
+            if res.status_code != 200 or "result" not in data:
+                raise RuntimeError(f"[{res.status_code}] {str(data)[:200]}")
+            text = (data.get("result", {}).get("response") or "").strip()
+            if not text:
+                raise RuntimeError("empty")
+            return text
+        except Exception as e:
+            last_err = str(e)
+            print(f"[quran_mentor] Cloudflare {m} fail: {e}")
+    raise RuntimeError(last_err)
+
+
+def call_scaleway(system_prompt: str, user_prompt: str) -> str:
+    if not SCALEWAY_KEY:
+        raise RuntimeError("SCALEWAY_API_KEY not set")
+    models = ["llama-3.3-70b-instruct", "qwen2.5-72b-instruct"]
+    last_err = "no models"
+    for m in models:
+        try:
+            return _openai_call(
+                "https://api.scaleway.ai/v1/chat/completions",
+                SCALEWAY_KEY,
+                m,
+                system_prompt,
+                user_prompt,
+                max_tokens=1024,
+            )
+        except Exception as e:
+            last_err = str(e)
+            print(f"[quran_mentor] Scaleway {m} fail: {e}")
+    raise RuntimeError(last_err)
+
+
+def call_llm_cascade(system_prompt: str, user_prompt: str) -> str:
+    providers = [
+        ("Groq", call_groq),
+        ("OpenRouter", call_openrouter),
+        ("Cloudflare", call_cloudflare),
+        ("Scaleway", call_scaleway),
+    ]
+    errors = []
+    for name, fn in providers:
+        try:
+            text = fn(system_prompt, user_prompt)
+            print(f"[quran_mentor] {name} OK | chars={len(text)}")
+            return text
+        except Exception as e:
+            errors.append(f"{name}: {e}")
+            print(f"[quran_mentor] {name} skipped: {e}")
+    raise RuntimeError(" | ".join(errors))
+
+
+def build_fallback(lang_code: str, user_name: str) -> str:
+    lang_info = LANGUAGES.get(lang_code, LANGUAGES["en"])
+    greeting = lang_info.get("greeting", "Assalamu alaikum")
+    base_lang = "ar" if lang_code in ("fa", "ur") else (lang_code if lang_code in FALLBACK_TEXTS else "en")
+    return f"{greeting}, {user_name}! {FALLBACK_TEXTS[base_lang]}"
 
 
 def ask_quran_mentor(user_name: str, user_age: int, lang_code: str, user_question: str, return_status: bool = False):
@@ -145,32 +227,25 @@ def ask_quran_mentor(user_name: str, user_age: int, lang_code: str, user_questio
 7. ОБЪЁМ: Строго 120–150 слов, 3 коротких абзаца. Обязательно закончи мысль полностью и поставь точку в конце.
 """.strip()
 
-    fallback = (
-        f"{lang_info['greeting']}, {user_name}! "
-        "Вспомни слова Всевышнего (Коран, 3:134): «...которые сдерживают гнев и прощают людей. "
-        "Поистине, Аллах любит творящих добро». "
-        "Береги себя от запретного, направь силы на благое и уповай на Аллаха."
-    )
-
+    fallback = build_fallback(lang_code, user_name)
     try:
-        raw_answer = call_gemini_direct(user_question, system_prompt, max_tokens=4096)
-        text = raw_answer.strip()
-        if return_status:
-            return text, True
-        return text
+        text = call_llm_cascade(system_prompt, user_question).strip()
+        return (text, True) if return_status else text
     except Exception as e:
         print(f"[quran_mentor] Fallback error: {e}")
-        if return_status:
-            return fallback, False
-        return fallback
+        return (fallback, False) if return_status else fallback
 
 
 def generate_personal_dua(user_name: str, target_name: str, situation: str, lang_code: str) -> str:
     lang_info = LANGUAGES.get(lang_code, LANGUAGES["en"])
-    dua_prompt = f"""
-Составь искреннее Дуа (мольбу) по Корану и Сунне на языке {lang_info['name']}.
+    system_prompt = f"""
+Ты — знаток Корана и Сунны. Составь искреннее Дуа (мольбу) на языке {lang_info['name']}.
 Заказчик: {user_name}. За кого: {target_name}. Просьба: {situation}.
 ОБЪЁМ: Компактно (до 150 слов), чтобы удобно читалось с телефона.
 Структура: 1. Кораническое дуа (сура и аят). 2. Текст Дуа на арабском. 3. Транскрипция буквами языка {lang_info['name']}. 4. Перевод смысла. 5. Короткое наставление (1–2 предложения).
 """.strip()
-    return call_gemini_direct(dua_prompt, max_tokens=4096)
+    try:
+        return call_llm_cascade(system_prompt, situation)
+    except Exception as e:
+        print(f"[quran_mentor] Dua fallback error: {e}")
+        return build_fallback(lang_code, user_name)
