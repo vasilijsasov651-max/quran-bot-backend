@@ -242,7 +242,6 @@ async def receive_post_desc(message: Message, state: FSMContext):
 
     await state.clear()
 
-    langs_ok = sum(1 for code in ALL_LANGS if translations.get(code, {}).get("title") == translations.get("ru", {}).get("title"))
     missing = [code for code in ALL_LANGS if translations.get(code, {}).get("title") == title_ru and code != "ru"]
 
     note = ""
